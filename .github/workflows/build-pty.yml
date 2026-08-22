@@ -1,0 +1,185 @@
+name: Build node-pty for CentOS 7
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Build pty.node for Node 22.23.2 + glibc 2.17
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          mkdir -p "$GITHUB_WORKSPACE/out"
+
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            quay.io/pypa/manylinux2014_x86_64 \
+            bash -lc '
+              set -euxo pipefail
+
+              NODE_VERSION="22.23.2"
+              PTY_VERSION="1.2.0-beta.15"
+
+              echo "===== BUILD ENVIRONMENT ====="
+              ldd --version | head -1
+              gcc --version | head -1
+              g++ --version | head -1
+              make --version | head -1
+
+              echo "===== DOWNLOAD NODE GLIBC 2.17 BUILD ====="
+
+              curl -fL \
+                "https://unofficial-builds.nodejs.org/download/release/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64-glibc-217.tar.xz" \
+                -o /tmp/node.tar.xz
+
+              mkdir -p /opt/node
+
+              tar -xJf /tmp/node.tar.xz \
+                -C /opt/node \
+                --strip-components=1
+
+              export PATH="/opt/node/bin:$PATH"
+
+              echo "===== NODE ====="
+              node --version
+              npm --version
+
+              echo "===== FIND PYTHON ====="
+
+              PYTHON=""
+
+              for p in \
+                /opt/python/cp311-cp311/bin/python \
+                /opt/python/cp310-cp310/bin/python \
+                /opt/python/cp39-cp39/bin/python \
+                /usr/bin/python3
+              do
+                if [ -x "$p" ]; then
+                  PYTHON="$p"
+                  break
+                fi
+              done
+
+              if [ -z "$PYTHON" ]; then
+                echo "No usable Python found"
+                exit 1
+              fi
+
+              export npm_config_python="$PYTHON"
+              export PYTHON="$PYTHON"
+
+              "$PYTHON" --version
+
+              echo "===== INSTALL NODE-PTY SOURCE ====="
+
+              rm -rf /tmp/pty-build
+              mkdir -p /tmp/pty-build
+              cd /tmp/pty-build
+
+              npm init -y
+
+              npm install \
+                "node-pty@${PTY_VERSION}" \
+                --ignore-scripts \
+                --no-audit \
+                --no-fund
+
+              cd node_modules/node-pty
+
+              echo "===== NODE-GYP ====="
+
+              NODE_GYP="$(npm root -g)/npm/node_modules/node-gyp/bin/node-gyp.js"
+
+              test -f "$NODE_GYP"
+
+              node "$NODE_GYP" --version
+
+              echo "===== BUILD ====="
+
+              node "$NODE_GYP" rebuild --jobs=max
+
+              echo "===== RESULT ====="
+
+              test -f build/Release/pty.node
+
+              ls -lh build/Release/pty.node
+              file build/Release/pty.node
+              ldd build/Release/pty.node || true
+
+              echo "===== GLIBC REQUIREMENTS ====="
+
+              strings build/Release/pty.node \
+                | grep -oE "GLIBC_[0-9.]+" \
+                | sort -Vu \
+                | uniq
+
+              echo "===== GLIBCXX REQUIREMENTS ====="
+
+              strings build/Release/pty.node \
+                | grep -oE "GLIBCXX_[0-9.]+" \
+                | sort -Vu \
+                | tail -20 || true
+
+              echo "===== CXXABI REQUIREMENTS ====="
+
+              strings build/Release/pty.node \
+                | grep -oE "CXXABI_[0-9.]+" \
+                | sort -Vu \
+                | tail -20 || true
+
+              echo "===== VERIFY NO GLIBC > 2.17 ====="
+
+              if strings build/Release/pty.node \
+                | grep -oE "GLIBC_[0-9.]+" \
+                | sort -Vu \
+                | grep -Eq "GLIBC_2\.(1[89]|[2-9][0-9])"
+              then
+                echo "ERROR: binary requires glibc newer than 2.17"
+                exit 1
+              fi
+
+              echo "===== LOAD TEST ====="
+
+              cd /tmp/pty-build
+
+              node -e \
+                "const pty=require(\"node-pty\"); console.log(\"NODE_PTY_BUILD_OK\", typeof pty.spawn)"
+
+              echo "===== EXPORT ====="
+
+              cp \
+                node_modules/node-pty/build/Release/pty.node \
+                /work/out/pty.node
+
+              chmod 0644 /work/out/pty.node
+
+              sha256sum /work/out/pty.node \
+                > /work/out/pty.node.sha256
+
+              {
+                echo "node_version=${NODE_VERSION}"
+                echo "node_pty_version=${PTY_VERSION}"
+                echo "arch=x86_64"
+                echo "glibc_target=2.17"
+                echo "build_image=manylinux2014_x86_64"
+              } > /work/out/BUILD_INFO.txt
+
+              echo "===== DONE ====="
+              cat /work/out/BUILD_INFO.txt
+              cat /work/out/pty.node.sha256
+            '
+
+      - name: Upload pty.node
+        uses: actions/upload-artifact@v4
+        with:
+          name: pty-node22-glibc217
+          path: |
+            out/pty.node
+            out/pty.node.sha256
+            out/BUILD_INFO.txt
+          if-no-files-found: error
